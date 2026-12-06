@@ -712,6 +712,8 @@
   .post-text,.th-text{overflow-wrap:anywhere;}
   a.lnk{color:var(--navy);font-weight:700;text-decoration:underline;text-decoration-color:var(--gold);text-underline-offset:2px;-webkit-tap-highlight-color:transparent;}
   a.lnk:active{opacity:.7;}
+  a.htag{color:var(--steel);font-weight:700;text-decoration:none;cursor:pointer;-webkit-tap-highlight-color:transparent;}
+  a.htag:active{opacity:.7;}
   .th-act{margin-top:5px;display:flex;flex-wrap:wrap;align-items:center;gap:0 16px;}
   .th-act .post-act{padding:6px 0;}
   .post-act.lad.on{color:var(--brick);font-weight:800;}
@@ -1657,6 +1659,24 @@
     if(shown.length > 42) shown = shown.slice(0, 40) + '…';
     return '<a class="lnk" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer nofollow ugc" onclick="event.stopPropagation()">' + esc(shown) + '</a>' + esc(tail);
   }
+  // #hashtags: letras, números y guion bajo (2 a 40), después de espacio, inicio o signo de apertura.
+  // Solo números (#1, #2) no cuentan. Si el navegador no entiende \p{L}, cae a letras latinas.
+  let TAG_RE;
+  try{ TAG_RE = new RegExp('(^|[\\s(\\[¿¡"\'“])#([\\p{L}\\p{N}_]{2,40})(?![\\p{L}\\p{N}_])', 'gu'); }
+  catch(e){ TAG_RE = /(^|[\s(\[¿¡"'“])#([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9_]{2,40})(?![A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9_])/g; }
+  function tagPlain(raw){
+    let out = '', last = 0, m;
+    TAG_RE.lastIndex = 0;
+    while((m = TAG_RE.exec(raw)) !== null){
+      const body = m[2];
+      if(!/[^0-9_]/.test(body)) continue; // solo números: no es hashtag
+      const start = m.index + m[1].length;
+      out += esc(raw.slice(last, start));
+      out += '<a class="htag" role="link" tabindex="0" data-tag="' + esc(body) + '" onclick="event.stopPropagation();feedTagOpen(this.dataset.tag)" onkeydown="if(event.key===\'Enter\'){event.stopPropagation();feedTagOpen(this.dataset.tag)}">#' + esc(body) + '</a>';
+      last = start + 1 + body.length;
+    }
+    return out + esc(raw.slice(last));
+  }
   function linkify(text){
     const t = String(text == null ? '' : text);
     let out = '', last = 0, m;
@@ -1665,11 +1685,11 @@
       const lead = m[2] ? m[2] : '';
       const link = m[1] || m[3];
       const start = m.index + lead.length;
-      out += esc(t.slice(last, start));
+      out += tagPlain(t.slice(last, start));
       out += linkAnchor(link);
       last = start + link.length;
     }
-    out += esc(t.slice(last));
+    out += tagPlain(t.slice(last));
     return out.replace(/\n/g, '<br>');
   }
   function norm(s){
@@ -2885,6 +2905,11 @@
     if(!box || !feedRows) return;
     const keep = {};
     box.querySelectorAll('.th-input').forEach(i => { if(i.value) keep[i.id] = i.value; });
+    if(!feedRows.length && feedTagOf(feedFilter) !== null){
+      box.innerHTML = '<div class="feed-empty"><b>Aún no hay publicaciones con #' + esc(feedTagOf(feedFilter)) + '</b>Puede que nadie lo haya usado todavía, o que se escribiera distinto.' +
+        '<div style="margin-top:14px;"><button class="btn-gold" type="button" onclick="salaClear(true)">Ver todo</button></div></div>';
+      return;
+    }
     if(!feedRows.length && feedFilter && salaOf(feedFilter)){
       box.innerHTML = '<div class="feed-empty"><b>Aún no hay publicaciones en ' + esc(salaOf(feedFilter).n) + '</b>Sé el primero en abrir la conversación en esta sala.' +
         '<div style="margin-top:14px;"><button class="btn-gold" type="button" onclick="salaPublish()">Publicar en esta sala</button></div></div>';
@@ -2910,7 +2935,7 @@
       if(FEED_AD.enabled && !feedFilter) cards.splice(1, 0, adCard());
     }
     if(!guestView && feedHasMore) cards.push('<div class="feed-more"><button class="btn-ghost" id="feedMoreBtn" type="button" onclick="feedMoreLoad()">Cargar más publicaciones</button></div>');
-    else if(!guestView && feedEnd) cards.push('<div class="feed-more feed-end">' + (feedFilter ? 'Llegaste al principio de esta sala.' : 'Llegaste al principio. Aquí empezó todo.') + '</div>');
+    else if(!guestView && feedEnd) cards.push('<div class="feed-more feed-end">' + (feedTagOf(feedFilter) !== null ? 'Llegaste al principio de este hashtag.' : feedFilter ? 'Llegaste al principio de esta sala.' : 'Llegaste al principio. Aquí empezó todo.') + '</div>');
     box.innerHTML = cards.join('');
     Object.keys(keep).forEach(k => { const el = document.getElementById(k); if(el){ el.value = keep[k]; if(/^thi-/.test(k)) thGrow(el, k.slice(4)); } });
     openThreads.forEach(id => threadPaint(id));
@@ -3026,6 +3051,30 @@
   let feedFilter = null;       // sala activa (slug) o null = todo el gremio
   let feedLoadFilter = null;   // filtro con el que arrancó la carga en curso
   let feedPending = false;     // pidieron otra sala mientras cargaba la anterior
+  // El mismo filtro sirve para un hashtag: feedFilter = '#Construccion' (las salas son slugs sin '#').
+  let feedRawLast = null;      // creado_en de la última fila que devolvió el servidor (en un hashtag se afinan y algunas se descartan)
+  function feedTagOf(f){ return (typeof f === 'string' && f.charAt(0) === '#') ? f.slice(1) : null; }
+  // lo que se agrega a la consulta: sala exacta, o contiene '#' + el inicio ASCII del hashtag (sin importar mayúsculas)
+  function feedFilterQS(f){
+    if(!f) return '';
+    const tg = feedTagOf(f);
+    if(tg === null) return '&sala=eq.' + encodeURIComponent(f);
+    const pre = (tg.match(/^[A-Za-z0-9_]*/) || [''])[0];
+    return '&contenido=ilike.' + encodeURIComponent('*#' + pre + '*');
+  }
+  // afina lo que trajo el servidor: el hashtag completo, sin importar mayúsculas ni acentos
+  function feedTagKeep(rows, f){
+    const tg = feedTagOf(f);
+    if(tg === null) return rows;
+    const k = norm(tg);
+    return rows.filter(p => {
+      const t = String(p && p.contenido != null ? p.contenido : '');
+      const re = new RegExp(TAG_RE.source, TAG_RE.flags);
+      let m;
+      while((m = re.exec(t)) !== null){ if(norm(m[2]) === k) return true; }
+      return false;
+    });
+  }
   // cuentas de me gusta/comentarios, autores y "mis me gusta" de un lote de publicaciones
   async function feedDecorate(rows, headers, tok){
     rows.forEach(p => {
@@ -3058,19 +3107,24 @@
       const tok = validToken();
       if(tok) headers.Authorization = 'Bearer ' + tok;
       const last = feedRows[feedRows.length - 1];
+      const isTag = feedTagOf(myFilter) !== null;
+      const cursor = (isTag && feedRawLast) ? feedRawLast : last.creado_en;
       const url = SUPABASE_URL + '/rest/v1/posts?select=' + feedSel + '&order=creado_en.desc&limit=' + FEED_MORE +
-        '&creado_en=lt.' + encodeURIComponent(last.creado_en) + (myFilter ? '&sala=eq.' + encodeURIComponent(myFilter) : '');
+        '&creado_en=lt.' + encodeURIComponent(cursor) + feedFilterQS(myFilter);
       const res = await fetchTimeout(url, { headers: headers }, 20000);
       if(!res.ok) throw new Error('posts ' + res.status);
-      const rows = await res.json();
-      if(!Array.isArray(rows)) throw new Error('posts formato');
+      const rawRows = await res.json();
+      if(!Array.isArray(rawRows)) throw new Error('posts formato');
       if(myFilter !== feedFilter) return;
+      const rawLen = rawRows.length;
+      if(isTag && rawLen) feedRawLast = rawRows[rawLen - 1].creado_en;
+      const rows = feedTagKeep(rawRows, myFilter);
       await feedDecorate(rows, headers, tok);
       if(myFilter !== feedFilter) return;
       const have = new Set(feedRows.map(p => Number(p.id)));
       rows.forEach(r => { if(!have.has(Number(r.id))) feedRows.push(r); });
       feedExtended = true;
-      feedHasMore = rows.length >= FEED_MORE;
+      feedHasMore = rawLen >= FEED_MORE;
       feedEnd = !feedHasMore;
       feedRender();
     }catch(e){
@@ -3095,7 +3149,7 @@
       const tok = validToken();
       if(tok) headers.Authorization = 'Bearer ' + tok;
       const base = SUPABASE_URL + '/rest/v1/posts?select=';
-      const tail = '&order=creado_en.desc&limit=' + (guest ? FEED_GUEST_N + 1 : FEED_PAGE) + (myFilter ? '&sala=eq.' + encodeURIComponent(myFilter) : '');
+      const tail = '&order=creado_en.desc&limit=' + (guest ? FEED_GUEST_N + 1 : FEED_PAGE) + feedFilterQS(myFilter);
       // Si faltan las tablas de me gusta/comentarios o la columna "sala", cae a versiones
       // más simples del feed en vez de romperse.
       // Se intenta primero con todo (editado + fotos); si falta una columna, cae a versiones más simples.
@@ -3119,9 +3173,12 @@
       edAvail = won.ed ? true : false;
       fotosAvail = won.fo ? true : false;
       menAvail = won.me ? true : false;
-      const rows = await res.json();
-      if(!Array.isArray(rows)) throw new Error('posts formato');
+      const rawRows = await res.json();
+      if(!Array.isArray(rawRows)) throw new Error('posts formato');
       if(myFilter !== feedFilter) return; // cambiaron de sala mientras cargaba
+      const rawLen = rawRows.length;
+      const rawLast = rawLen ? rawRows[rawLen - 1].creado_en : null;
+      const rows = feedTagKeep(rawRows, myFilter);
       feedSel = won.sel;
       await feedDecorate(rows, headers, tok);
       if(guest){
@@ -3137,7 +3194,8 @@
         const ids = new Set(rows.map(r => Number(r.id)));
         merged = rows.concat(feedRows.filter(p => !ids.has(Number(p.id)) && Date.parse(p.creado_en) < cut));
       } else {
-        feedHasMore = !guest && rows.length >= FEED_PAGE; feedEnd = false; feedExtended = false;
+        feedHasMore = !guest && rawLen >= FEED_PAGE; feedEnd = false; feedExtended = false;
+        feedRawLast = rawLast;
       }
       feedGuestMode = guest;
       feedRows = merged;
@@ -3154,7 +3212,7 @@
       if(feedRows){
         feedRender();
       } else {
-        box.innerHTML = '<div class="feed-empty"><b>No se pudo cargar ' + (myFilter ? 'esta sala' : 'el feed') + '</b>Revisa tu conexión e inténtalo de nuevo.' +
+        box.innerHTML = '<div class="feed-empty"><b>No se pudo cargar ' + (feedTagOf(myFilter) !== null ? 'este hashtag' : myFilter ? 'esta sala' : 'el feed') + '</b>Revisa tu conexión e inténtalo de nuevo.' +
           '<div class="th-note" style="margin-top:8px;">Detalle técnico: ' + esc(feedErr || 'sin respuesta') + '</div>' +
           '<button class="btn-ghost" type="button" onclick="feedLoad(true)">Reintentar</button></div>';
       }
@@ -3538,7 +3596,7 @@
   ];
   function salaOf(k){ return SALAS.find(x => x.k === k) || null; }
   function salaChip(p){
-    const x = !feedFilter && p && p.sala ? salaOf(p.sala) : null;
+    const x = (!feedFilter || feedTagOf(feedFilter) !== null) && p && p.sala ? salaOf(p.sala) : null;
     return x ? '<button class="sala-chip" type="button" aria-label="Abrir la sala ' + esc(x.n) + '" onclick="openSala(\'' + x.k + '\')">' + x.ic + ' ' + esc(x.n) + '</button>' : '';
   }
 
@@ -3592,9 +3650,17 @@
   function salaBarRender(){
     const bar = document.getElementById('sala-bar');
     const lab = document.getElementById('feed-label');
-    const x = feedFilter ? salaOf(feedFilter) : null;
-    if(lab) lab.textContent = x ? 'Publicaciones de la sala' : 'Publicaciones de la comunidad';
+    const tg = feedTagOf(feedFilter);
+    const x = feedFilter && tg === null ? salaOf(feedFilter) : null;
+    if(lab) lab.textContent = tg !== null ? 'Publicaciones con #' + tg : x ? 'Publicaciones de la sala' : 'Publicaciones de la comunidad';
     if(!bar) return;
+    if(tg !== null){
+      bar.style.display = 'block';
+      bar.innerHTML = '<div class="sala-bar-main"><div class="forum-ico" style="background:var(--gold);color:var(--navy);">#</div>' +
+        '<div><div class="sala-bar-name">#' + esc(tg) + '</div><div class="sala-bar-desc">Publicaciones de la comunidad que usan este hashtag</div></div></div>' +
+        '<div class="sala-bar-actions"><button class="post-act" type="button" onclick="salaClear(true)">Ver todo ✕</button></div>';
+      return;
+    }
     if(!x){ bar.style.display = 'none'; bar.innerHTML = ''; return; }
     bar.style.display = 'block';
     bar.innerHTML = '<div class="sala-bar-main"><div class="forum-ico" style="background:' + x.bg + ';color:' + x.fg + ';">' + x.ic + '</div>' +
@@ -3630,6 +3696,21 @@
     document.getElementById('screenSub').textContent = 'Sala · ' + x.d;
     feedLoad(); // por si go() no la disparó
   }
+  // tocar un #hashtag = el feed de Inicio filtrado por ese hashtag (mismo mecanismo que una sala)
+  function feedTagOpen(tag){
+    const tg = String(tag || '').replace(/^#/, '');
+    if(!tg) return;
+    if(!myId()){ needLogin('Regístrate gratis para explorar por hashtag'); return; }
+    feedFilter = '#' + tg; feedRows = null; feedStamp = 0; feedRawLast = null; feedResetPaging();
+    salaBarRender();
+    const box = document.getElementById('feed-list');
+    if(box) box.innerHTML = '<div class="feed-empty">Cargando publicaciones…</div>';
+    go('inicio', document.querySelector('.navbtn[data-screen="comunidad"]'));
+    document.getElementById('screenTitle').textContent = '#' + tg;
+    document.getElementById('screenSub').textContent = 'Publicaciones con este hashtag';
+    feedLoad(); // por si go() no la disparó
+  }
+  window.feedTagOpen = feedTagOpen;
   const PUB_PH = 'Cuéntale a la comunidad qué estás construyendo, qué duda tienes o a quién buscas…';
   // al elegir una sala con ajustes propios (Proveedores): categoría sugerida y texto de ayuda
   function spClose(){
